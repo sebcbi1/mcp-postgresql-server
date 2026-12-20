@@ -67,6 +67,84 @@ def load_project_dotenv(override: bool = False):
 load_project_dotenv()
 
 
+class ReadOnlyViolation(Exception):
+    """Raised when a query is refused in read-only mode"""
+
+
+_DOLLAR_TAG = re.compile(r'\$(?:[A-Za-z_\x80-\U0010ffff][A-Za-z0-9_\x80-\U0010ffff]*)?\$')
+
+
+def _is_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch in '_$'
+
+
+def _continues_word(sql: str, i: int) -> bool:
+    """True if sql[i] is glued to an identifier before it. Refuses when that word is a number or
+    parameter ($1), because PostgreSQL versions split such tokens differently."""
+    j = i
+    while j > 0 and _is_ident_char(sql[j - 1]):
+        j -= 1
+    if j == i:
+        return False
+    if not (sql[j].isalpha() or sql[j] == '_'):
+        raise ReadOnlyViolation("Ambiguous token after a number or parameter is not allowed in read-only mode.")
+    return True
+
+
+def blank_literals_and_comments(sql: str) -> str:
+    """
+    Replace string literals, quoted identifiers, dollar-quoted bodies and comments with a space,
+    following PostgreSQL's lexer, so keyword and ';' checks only see SQL code.
+    Raises ReadOnlyViolation on anything left unterminated.
+    """
+    out = []
+    i, n = 0, len(sql)
+    while i < n:
+        c = sql[i]
+        if sql.startswith('--', i):
+            end = sql.find('\n', i)
+            i = n if end == -1 else end
+        elif sql.startswith('/*', i):
+            depth, i = 1, i + 2  # PostgreSQL block comments nest
+            while depth:
+                if i >= n:
+                    raise ReadOnlyViolation("Unterminated block comment.")
+                if sql.startswith('/*', i):
+                    depth, i = depth + 1, i + 2
+                elif sql.startswith('*/', i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+        elif c in ("'", '"'):
+            # Backslash escapes only in E'...' strings, where the E starts a token
+            backslash = c == "'" and i > 0 and sql[i - 1] in 'eE' and not _continues_word(sql, i - 1)
+            i += 1
+            while True:
+                if i >= n:
+                    raise ReadOnlyViolation("Unterminated quoted string or identifier.")
+                if backslash and sql[i] == '\\':
+                    i += 2
+                elif sql[i] == c:
+                    if sql.startswith(c, i + 1):  # doubled quote is an escaped quote
+                        i += 2
+                    else:
+                        i += 1
+                        break
+                else:
+                    i += 1
+        elif c == '$' and not _continues_word(sql, i) and (tag := _DOLLAR_TAG.match(sql, i)):
+            end = sql.find(tag.group(0), tag.end())
+            if end == -1:
+                raise ReadOnlyViolation("Unterminated dollar-quoted string.")
+            i = end + len(tag.group(0))
+        else:
+            out.append(c)
+            i += 1
+            continue
+        out.append(' ')
+    return ''.join(out)
+
+
 class DatabaseConfig:
     """Database configuration management"""
     
@@ -121,10 +199,11 @@ class DatabaseConfig:
 class DatabasePool:
     """Database connection pool manager"""
     
-    def __init__(self, database_url: Optional[str] = None):
+    def __init__(self, database_url: Optional[str] = None, read_only: bool = False):
         self._pool = None
         self._config = DatabaseConfig()
         self.database_url = database_url
+        self.read_only = read_only
     
     def initialize(self):
         """Initialize database connection pool"""
@@ -135,8 +214,11 @@ class DatabasePool:
         try:
             db_config = self._config.load_config(self.database_url)
             logger.info(f"Initializing database connection pool to {db_config['host']}:{db_config['port']}/{db_config['database']}")
-            
+
+            # Second layer behind the query check: the server refuses writes in read-only transactions
+            extra = {'options': '-c default_transaction_read_only=on'} if self.read_only else {}
             self._pool = psycopg2.pool.ThreadedConnectionPool(
+                **extra,
                 minconn=db_config['minconn'],
                 maxconn=db_config['maxconn'],
                 host=db_config['host'],
@@ -193,16 +275,19 @@ class DatabaseExecutor:
             sql: SQL query string
         Returns: True if query is read-only, raises Exception if not
         """
-        # Normalize SQL - remove comments and extra whitespace
-        normalized_sql = re.sub(r'--.*?(\n|$)', '', sql, flags=re.MULTILINE)  # Remove line comments
-        normalized_sql = re.sub(r'/\*.*?\*/', '', normalized_sql, flags=re.DOTALL)  # Remove block comments
+        # Normalize SQL - blank out literals and comments, then extra whitespace
+        normalized_sql = blank_literals_and_comments(sql)
         normalized_sql = re.sub(r'\s+', ' ', normalized_sql).strip().upper()  # Normalize whitespace
-        
+
+        # One statement only: a second one could COMMIT and run anything
+        if ';' in normalized_sql.rstrip('; '):
+            raise ReadOnlyViolation("Multiple statements are not allowed in read-only mode.")
+
         # Check for write operations
         for operation in self.write_operations:
             pattern = rf'\b{operation}\b'
             if re.search(pattern, normalized_sql):
-                raise Exception(f"Write operation '{operation}' is not allowed. Only read-only operations (SELECT, WITH, SHOW, EXPLAIN, DESCRIBE) are permitted.")
+                raise ReadOnlyViolation(f"Write operation '{operation}' is not allowed. Only read-only operations (SELECT, WITH, SHOW, EXPLAIN, DESCRIBE) are permitted.")
         
         # Check for specific forbidden patterns
         forbidden_patterns = [
@@ -216,7 +301,7 @@ class DatabaseExecutor:
         
         for pattern in forbidden_patterns:
             if re.search(pattern, normalized_sql):
-                raise Exception(f"Operation matching pattern '{pattern}' is not allowed. Only read-only operations are permitted.")
+                raise ReadOnlyViolation(f"Operation matching pattern '{pattern}' is not allowed. Only read-only operations are permitted.")
         
         # Allow specific read operations
         allowed_start_patterns = [
@@ -232,7 +317,7 @@ class DatabaseExecutor:
         is_allowed = any(re.match(pattern, normalized_sql) for pattern in allowed_start_patterns)
         
         if not is_allowed:
-            raise Exception(f"Query type not allowed. Only SELECT, WITH, SHOW, EXPLAIN, and DESCRIBE operations are permitted. Query starts with: {normalized_sql[:50]}...")
+            raise ReadOnlyViolation(f"Query type not allowed. Only SELECT, WITH, SHOW, EXPLAIN, and DESCRIBE operations are permitted. Query starts with: {normalized_sql[:50]}...")
         
         return True
     
@@ -255,26 +340,30 @@ class DatabaseExecutor:
         if params:
             logger.debug(f"Query parameters: {params}")
         
-        # Validate query is read-only before execution (if read_only mode is enabled)
-        if self.read_only:
-            try:
-                self.validate_read_only_query(sql)
-                logger.debug("Query validated as read-only")
-            except Exception as e:
-                logger.warning(f"Query validation failed: {e}")
-                raise
-        
         connection = None
         cursor = None
-        
+
         try:
             # Get connection from pool
             connection = self.pool.get_connection()
             cursor = connection.cursor()
-            
+
+            # With this off, '\' escapes quotes in plain strings and the scanner would misread them
+            if self.read_only and connection.get_parameter_status('standard_conforming_strings') != 'on':
+                raise ReadOnlyViolation("Read-only mode requires standard_conforming_strings=on on the server.")
+
+            # psycopg2 fills params in client-side, ignoring quotes in the SQL, so validate
+            # and run the exact text the server will receive
+            query = cursor.mogrify(sql, params)
+
+            # Validate query is read-only before execution (if read_only mode is enabled)
+            if self.read_only:
+                self.validate_read_only_query(query.decode(psycopg2.extensions.encodings[connection.encoding]))
+                logger.debug("Query validated as read-only")
+
             # Execute query
             start_time = time.time()
-            cursor.execute(sql, params)
+            cursor.execute(query)
             execution_time = time.time() - start_time
             
             # Fetch results if it's a SELECT query
@@ -291,6 +380,9 @@ class DatabaseExecutor:
         except Exception as error:
             if connection:
                 connection.rollback()
+            if isinstance(error, ReadOnlyViolation):
+                logger.warning(f"Query validation failed: {error}")
+                raise
             logger.error(f"Database query failed: {str(error)}", exc_info=True)
             raise Exception(f"Database query failed: {str(error)}")
         finally:
@@ -352,7 +444,7 @@ class DatabaseManager:
             read_only_env = os.getenv('MCP_POSTGRESQL_READ_ONLY', 'true')
             read_only = read_only_env.lower() != 'false'
         
-        self.pool = DatabasePool(database_url)
+        self.pool = DatabasePool(database_url, read_only=read_only)
         self.executor = DatabaseExecutor(self.pool, read_only=read_only)
         self._initialized = False
         self.read_only = read_only
